@@ -86,7 +86,7 @@
   };
 
   window.delMem = function (u) {
-    form('عضو ' + u + ' حذف شود؟', [], function () {
+    form('عضو ' + u + ' حذف شود؟ همه‌ی فایل‌ها، مشتری‌ها و کارهای این عضو هم برای همیشه پاک می‌شود. اگر می‌خواهی اطلاعاتش بماند، به‌جای حذف، در «مرکز مدیریت اعضا» غیرفعالش کن.', [], function () {
       rpc('admin_del_member', { p_u: u }).then(function () { MEM = null; render(); })
         .catch(function () { alert('حذف انجام نشد.'); });
     }, 'بله، حذف شود');
@@ -533,6 +533,323 @@
       return '<div class="mu" style="margin:4px 0">' + tag(x.c.code) + ' ' + esc(x.c.name) + ' · پایان قرارداد: ' + jd(x.c.e_end) + ' · ' + leaseText(x.d) + '</div>';
     }).join('') + '</div>';
     var mk = '<div class="sec">وضعیت دسته‌ها</div>', i = h.indexOf(mk);
+    return i < 0 ? h + card : h.slice(0, i) + card + h.slice(i);
+  };
+})();
+
+/* ===== کارت پشتیبان‌گیری (ظاهر جدید + نمایش آخرین پشتیبان) ===== */
+(function () {
+  var KEY = 'bk_last';
+  function last() { try { return localStorage.getItem(KEY) || ''; } catch (e) { return ''; } }
+  function ago(d) { return Math.round((new Date(today() + 'T12:00:00') - new Date(d + 'T12:00:00')) / 864e5); }
+  function card() {
+    var l = last(), n = l ? ago(l) : null;
+    var badge = !l ? '<span class="st r">هنوز نگرفته‌ای</span>'
+      : n > 7 ? '<span class="st y">' + fa(n) + ' روز پیش</span>'
+      : '<span class="st g">' + (n <= 0 ? 'امروز' : fa(n) + ' روز پیش') + '</span>';
+    return '<div class="card"><div class="row"><b>💾 پشتیبان‌گیری</b>' + badge + '</div>' +
+      '<div class="mu" style="margin-top:6px">یک نسخه‌ی مستقل از همه‌ی اطلاعات (فایل‌ها، مشتری‌ها، ارتباطات، معاملات، هزینه‌ها و...) روی گوشی ذخیره می‌شود. پیشنهاد: هفته‌ای یک بار.</div>' +
+      (l ? '<div class="mu" style="margin-top:4px">آخرین پشتیبان: ' + jd(l) + '</div>' : '') +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">' +
+      '<button class="btn" onclick="doBackup()">دریافت فایل پشتیبان</button>' +
+      '<label class="btn g" style="display:inline-block;margin:0;cursor:pointer">بازگردانی از پشتیبان<input type="file" accept=".json,application/json" onchange="restore(this)" style="display:none"></label>' +
+      '</div>' +
+      '<div class="note">بازگردانی، اطلاعات فعلی را با فایل پشتیبان جایگزین می‌کند؛ قبل از تأیید یک پشتیبان تازه بگیر.</div></div>';
+  }
+  window.doBackup = function () {
+    Promise.resolve(backup()).then(function () {
+      try { localStorage.setItem(KEY, today()); } catch (e) {}
+      render();
+    });
+  };
+  var os = window.setV;
+  window.setV = function () {
+    var h = os();
+    var a = h.indexOf('<div class="card"><b>پشتیبان‌گیری</b>');
+    return a < 0 ? h : h.slice(0, a) + card();
+  };
+})();
+
+/* ===== مرکز مدیریت اعضا و کارها (مدیر) ===== */
+(function () {
+  var PK = [['main_files', 'فایل‌های دپارتمان'], ['files', 'فایل‌های من (شخصی)'], ['customers', 'مشتری‌های من (شخصی)'], ['tasks', 'کارهای من'], ['calendar', 'تقویم'], ['match', 'فایل مناسب برای مشتری'], ['reports', 'بازدید و گزارش']];
+  var TSL = { pending: 'در انتظار انجام', in_progress: 'در حال پیگیری', completed: 'انجام شد' };
+  var H = { tab: 'm', members: null, tasks: null, transfers: null, fm: '', fs: '', view: null, vdata: null, vtab: 'files' };
+  var cache = { tasks: [], transfers: [], ts: 0, sig: '' };
+
+  function rpc(n, b) {
+    return sbReq('/rest/v1/rpc/' + n, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b || {}) })
+      .then(function (r) { return r.text(); })
+      .then(function (t) { try { return JSON.parse(t); } catch (e) { return null; } });
+  }
+  function dt(ts, time) {
+    if (!ts) return '—';
+    var d = new Date(ts);
+    var s = d.toLocaleDateString('fa-IR-u-ca-persian', { year: 'numeric', month: 'long', day: 'numeric' });
+    if (time) s += ' · ' + d.toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
+    return s;
+  }
+  var late = function (t) { return !!(t.due && t.status !== 'completed' && new Date(t.due) < new Date()); };
+  var msg = function (m) { alert(m); };
+  function fail() { msg('انجام نشد؛ اینترنت را بررسی کن یا مطمئن شو setup-members-plus.sql اجرا شده است.'); }
+
+  /* ---------- پوسته‌ی مرکز مدیریت ---------- */
+  function shell() {
+    var el = document.getElementById('hub');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'hub';
+      el.style.cssText = 'position:fixed;inset:0;z-index:15;background:var(--bg);overflow:auto';
+      el.addEventListener('click', onClick);
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+  function draw() {
+    var el = shell();
+    var tabs = [['m', 'اعضا'], ['t', 'کارها'], ['p', 'پیشنهادها' + (cache.transfers.length ? ' (' + fa(cache.transfers.length) + ')' : '')]];
+    el.innerHTML = '<div style="position:sticky;top:0;z-index:2;background:var(--cd);border-bottom:1px solid var(--bd);padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px"><b>مرکز مدیریت اعضا</b><button class="btn g" data-h="close">بستن</button></div>' +
+      '<div style="max-width:760px;margin:0 auto;padding:12px"><div class="chips">' + tabs.map(function (t) { return '<button class="' + (H.tab === t[0] ? 'on' : '') + '" data-h="tab" data-v="' + t[0] + '">' + t[1] + '</button>'; }).join('') + '</div><div id="hubc"></div></div>';
+    body();
+  }
+  window.openHub = function (tab) { H.tab = tab || 'm'; H.view = null; shell(); draw(); load(); };
+  function load() {
+    var c = document.getElementById('hubc');
+    if (c && H.members === null && H.tab === 'm') c.innerHTML = '<div class="card mu">در حال بارگذاری…</div>';
+    var jobs = [];
+    if (H.tab === 'm' || H.members === null) jobs.push(rpc('admin_members_info').then(function (d) { H.members = Array.isArray(d) ? d : []; }));
+    if (H.tab === 't') jobs.push(rpc('admin_tasks', { p_member: H.fm, p_status: H.fs }).then(function (d) { H.tasks = Array.isArray(d) ? d : []; }));
+    if (H.tab === 'p') jobs.push(rpc('admin_transfers', { p_status: 'pending' }).then(function (d) { H.transfers = Array.isArray(d) ? d : []; cache.transfers = H.transfers; }));
+    Promise.all(jobs).then(body).catch(function () { var c2 = document.getElementById('hubc'); if (c2) c2.innerHTML = '<div class="card mu" style="color:var(--bad)">دریافت اطلاعات انجام نشد؛ اینترنت را بررسی کن یا مطمئن شو setup-members-plus.sql اجرا شده است.</div>'; });
+  }
+  function body() {
+    var c = document.getElementById('hubc');
+    if (!c) return;
+    if (H.view) { c.innerHTML = viewData(); return; }
+    c.innerHTML = H.tab === 'm' ? membersHtml() : H.tab === 't' ? tasksHtml() : transfersHtml();
+  }
+
+  /* ---------- اعضا ---------- */
+  function membersHtml() {
+    var l = H.members || [];
+    if (!l.length) return '<div class="card mu">هنوز عضوی نساخته‌ای. از تنظیمات، «افزودن عضو» را بزن.</div>';
+    return l.map(function (m) {
+      return '<div class="card"' + (m.active ? '' : ' style="opacity:.75"') + '><div class="row"><div><b>' + esc(m.u) + '</b>' +
+        '<div class="mu">آخرین ورود: ' + dt(m.last_login, 1) + '</div>' +
+        '<div class="mu">فایل: ' + fa(m.files) + ' · مشتری: ' + fa(m.cust) + '</div>' +
+        '<div class="mu">کارها: ' + fa(m.tasks_pending) + ' در انتظار · ' + fa(m.tasks_progress) + ' در حال پیگیری · ' + fa(m.tasks_done) + ' انجام‌شده' + (m.tasks_late ? ' · <b style="color:var(--bad)">' + fa(m.tasks_late) + ' عقب‌افتاده</b>' : '') + '</div>' +
+        (m.proposals ? '<div class="mu">پیشنهاد در انتظار تأیید: ' + fa(m.proposals) + '</div>' : '') +
+        '</div><span class="st ' + (m.active ? 'g' : 'r') + '">' + (m.active ? 'فعال' : 'غیرفعال') + '</span></div>' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">' +
+        '<button class="btn s" style="padding:2px 10px;font-size:12px" data-h="view" data-v="' + esc(m.u) + '">مشاهده‌ی اطلاعات</button>' +
+        '<button class="btn g" style="padding:2px 10px;font-size:12px" data-h="assign" data-v="' + esc(m.u) + '">ارجاع کار</button>' +
+        '<button class="btn g" style="padding:2px 10px;font-size:12px" data-h="perms" data-v="' + esc(m.u) + '">دسترسی‌ها</button>' +
+        '<button class="btn g" style="padding:2px 10px;font-size:12px" data-h="toggle" data-v="' + esc(m.u) + '">' + (m.active ? 'غیرفعال کن' : 'فعال کن') + '</button></div></div>';
+    }).join('');
+  }
+  function memberBy(u) { return (H.members || []).find(function (x) { return x.u === u; }); }
+  function permsDialog(u) {
+    var m = memberBy(u);
+    if (!m) return;
+    var o = {}, keys = [];
+    PK.forEach(function (p) { keys.push(p[0]); o[p[0]] = (m.perms && m.perms[p[0]] === false) ? '0' : '1'; });
+    form('دسترسی‌های ' + u, PK.map(function (p) { return { k: p[0], l: p[1], t: 's', o: '<option value="1">روشن</option><option value="0">خاموش</option>' }; }), function (v) {
+      var np = {};
+      keys.forEach(function (k) { np[k] = v[k] !== '0'; });
+      rpc('admin_member_set', { p_u: u, p_active: null, p_perms: np }).then(function () { H.members = null; load(); }).catch(fail);
+    });
+    fillF(o, keys);
+  }
+  function toggle(u) {
+    var m = memberBy(u);
+    if (!m) return;
+    form((m.active ? 'عضو ' + u + ' غیرفعال شود؟ دیگر نمی‌تواند وارد شود، ولی اطلاعاتش می‌ماند.' : 'عضو ' + u + ' دوباره فعال شود؟'), [], function () {
+      rpc('admin_member_set', { p_u: u, p_active: !m.active, p_perms: null }).then(function () { H.members = null; load(); }).catch(fail);
+    }, 'بله');
+  }
+
+  /* ---------- مشاهده‌ی اطلاعات عضو ---------- */
+  function openView(u) {
+    H.view = u; H.vdata = null; H.vtab = 'files';
+    body();
+    rpc('admin_member_data', { p_u: u }).then(function (d) { H.vdata = d || { files: [], cust: [], vis: [], rep: [] }; body(); }).catch(function () { H.vdata = { files: [], cust: [], vis: [], rep: [] }; body(); fail(); });
+  }
+  function viewData() {
+    var d = H.vdata;
+    var head = '<div class="row" style="margin-bottom:8px"><b>' + esc(H.view) + '</b><button class="btn g" style="padding:2px 10px;font-size:12px" data-h="back">بازگشت</button></div>';
+    if (!d) return head + '<div class="card mu">در حال بارگذاری…</div>';
+    var tabs = [['files', 'فایل‌ها (' + fa(d.files.length) + ')'], ['cust', 'مشتری‌ها (' + fa(d.cust.length) + ')'], ['vis', 'بازدیدها (' + fa(d.vis.length) + ')'], ['rep', 'گزارش‌ها (' + fa(d.rep.length) + ')']];
+    var chips = '<div class="chips">' + tabs.map(function (t) { return '<button class="' + (H.vtab === t[0] ? 'on' : '') + '" data-h="vtab" data-v="' + t[0] + '">' + t[1] + '</button>'; }).join('') + '</div>';
+    var l = d[H.vtab] || [], out;
+    if (H.vtab === 'files') out = l.map(function (f) {
+      return '<div class="card"><div class="row"><div><b>' + esc(f.area) + '</b> · ' + fa(f.size) + ' متر<div class="mu">' + esc(FC[f.cat] || '') + ' · ' + fa(f.price) + ' تومان</div><div class="mu">مالک: ' + esc(f.owner) + (f.phone ? ' · ' + esc(f.phone) : '') + '</div>' + (f.note ? '<div class="mu" style="white-space:pre-wrap">' + esc(f.note) + '</div>' : '') + '</div>' + tag(f.code) + '</div></div>';
+    }).join('');
+    else if (H.vtab === 'cust') out = l.map(function (c) {
+      return '<div class="card"><div class="row"><div><b>' + esc(c.name) + '</b><div class="mu">' + esc(FC[c.cat] || '') + (+c.bmax ? ' · تا ' + fa(c.bmax) + ' تومان' : '') + (c.area ? ' · ' + esc(c.area) : '') + '</div>' + (c.phone ? '<div class="mu">' + esc(c.phone) + '</div>' : '') + (c.next ? '<div class="mu">تماس بعدی: ' + jd(c.next) + '</div>' : '') + (c.note ? '<div class="mu" style="white-space:pre-wrap">' + esc(c.note) + '</div>' : '') + '</div>' + tag(c.code) + '</div></div>';
+    }).join('');
+    else if (H.vtab === 'vis') out = l.map(function (v) {
+      return '<div class="card"><div class="row"><div>' + tag(v.cust) + ' ← ' + tag(v.file) + '<div class="mu" style="margin-top:4px">' + jd(v.date) + (v.note ? ' · ' + esc(v.note) : '') + '</div></div><span class="st">' + esc(v.res || '') + '</span></div></div>';
+    }).join('');
+    else out = l.map(function (r) {
+      return '<div class="card"><div class="row"><b>' + jd(r.date) + '</b><span class="mu">' + (r.calls ? 'تماس: ' + fa(r.calls) + ' ' : '') + (r.visits ? 'بازدید: ' + fa(r.visits) : '') + '</span></div><div style="white-space:pre-wrap">' + esc(r.text) + '</div></div>';
+    }).join('');
+    return head + chips + (out || '<div class="card mu">موردی ثبت نشده.</div>');
+  }
+
+  /* ---------- ارجاع کار ---------- */
+  function ensureMembers() { return H.members ? Promise.resolve() : rpc('admin_members_info').then(function (d) { H.members = Array.isArray(d) ? d : []; }); }
+  function assignDialog(member, pre) {
+    pre = pre || {};
+    ensureMembers().then(function () {
+      var act = (H.members || []).filter(function (m) { return m.active; });
+      if (!act.length) { msg('عضو فعالی وجود ندارد. اول از تنظیمات یک عضو بساز.'); return; }
+      form('ارجاع کار به مشاور', [
+        { k: 'member', l: 'مشاور', t: 's', o: '<option value="">— انتخاب کن —</option>' + act.map(function (m) { return '<option value="' + esc(m.u) + '">' + esc(m.u) + '</option>'; }).join('') },
+        { k: 'title', l: 'عنوان کار' },
+        { k: 'desc', l: 'توضیحات و دستورالعمل', t: 'a' },
+        { k: 'due', l: 'مهلت انجام', t: 'date' }
+      ], function (v) {
+        if (!v.member || !v.title) { msg('مشاور و عنوان کار را وارد کن.'); return; }
+        var due = v.due ? new Date(v.due + 'T20:00:00').toISOString() : null;
+        rpc('admin_task_create', { p_member: v.member, p_title: v.title, p_desc: v.desc || '', p_cust: pre.cust || null, p_file: pre.file || null, p_due: due })
+          .then(function () { cache.ts = 0; H.members = null; H.tasks = null; msg('کار ارجاع شد.'); if (document.getElementById('hub')) load(); })
+          .catch(fail);
+      }, 'ارجاع');
+      fillF({ member: member || '', title: pre.title || '', desc: pre.desc || '' }, ['member', 'title', 'desc']);
+    }).catch(fail);
+  }
+  window.assignFrom = function (k, code) {
+    if (k === 'f') {
+      var f = S.files.find(function (x) { return x.code === code; });
+      if (!f) return;
+      assignDialog('', { file: code, title: 'پیگیری فایل ' + code, desc: 'فایل ' + code + ' — ' + (FC[f.cat] || '') + '\nمنطقه: ' + (f.area || '') + ' · ' + (f.size || 0) + ' متر · قیمت: ' + fa(f.price) + ' تومان' });
+    } else {
+      var c = S.cust.find(function (x) { return x.code === code; });
+      if (!c) return;
+      assignDialog('', { cust: code, title: 'پیگیری مشتری ' + c.name, desc: 'مشتری: ' + c.name + (c.phone ? '\nتلفن: ' + c.phone : '') + '\nدنبال: ' + (FC[c.cat] || '') + (c.budget ? '\nبودجه: ' + c.budget : '') + (c.area ? '\nمنطقه: ' + c.area : '') + (c.other ? '\nنیازها: ' + c.other : '') });
+    }
+  };
+
+  /* ---------- کارها ---------- */
+  function tasksHtml() {
+    var ms = H.members || [];
+    var f = '<div class="card"><div class="row" style="align-items:flex-end;gap:8px"><label style="flex:1">مشاور<select data-h="fm"><option value="">همه</option>' + ms.map(function (m) { return '<option value="' + esc(m.u) + '"' + (H.fm === m.u ? ' selected' : '') + '>' + esc(m.u) + '</option>'; }).join('') + '</select></label><label style="flex:1">وضعیت<select data-h="fs"><option value="">همه</option>' + Object.keys(TSL).map(function (s) { return '<option value="' + s + '"' + (H.fs === s ? ' selected' : '') + '>' + TSL[s] + '</option>'; }).join('') + '</select></label></div><button class="btn" style="margin-top:4px" data-h="assign" data-v="">＋ ارجاع کار جدید</button></div>';
+    var l = H.tasks || [];
+    var cards = l.map(function (t) {
+      var notes = (t.notes || []).map(function (n) { return '<div style="font-size:13px;margin-top:6px"><b>' + (n.by === 'admin' ? 'مدیر' : esc(n.by)) + '</b> <span class="mu">' + dt(n.at, 1) + '</span><div style="white-space:pre-wrap">' + esc(n.body) + '</div></div>'; }).join('');
+      return '<div class="card' + (late(t) ? ' warn' : '') + '"><div class="row"><div><b>' + esc(t.title) + '</b><div class="mu">مشاور: ' + esc(t.member) + (t.due ? ' · مهلت: ' + dt(t.due) : '') + (late(t) ? ' <span class="st r">عقب‌افتاده</span>' : '') + '</div>' + (t.description ? '<div class="mu" style="white-space:pre-wrap">' + esc(t.description) + '</div>' : '') + ((t.cust || t.file) ? '<div class="mu">' + (t.cust ? 'مشتری: ' + tag(t.cust) + ' ' : '') + (t.file ? 'فایل: ' + tag(t.file) : '') + '</div>' : '') +
+        (t.report ? '<div style="margin-top:6px"><b style="font-size:13px">گزارش مشاور:</b><div style="white-space:pre-wrap">' + esc(t.report) + '</div></div>' : '') + '</div><span class="st ' + (t.status === 'completed' ? 'g' : t.status === 'in_progress' ? 'y' : '') + '">' + TSL[t.status] + '</span></div>' +
+        (notes ? '<div style="border-top:1px dashed var(--bd);margin-top:8px;padding-top:4px">' + notes + '</div>' : '') +
+        '<textarea rows="2" id="hn-' + t.id + '" placeholder="یادداشت برای مشاور…" style="margin-top:8px"></textarea>' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn g" style="padding:2px 10px;font-size:12px" data-h="tnote" data-v="' + t.id + '">ارسال یادداشت</button>' +
+        Object.keys(TSL).filter(function (s) { return s !== t.status; }).map(function (s) { return '<button class="btn g" style="padding:2px 10px;font-size:12px" data-h="tstatus" data-v="' + t.id + '|' + s + '">' + TSL[s] + '</button>'; }).join('') +
+        '<button class="btn g" style="padding:2px 10px;font-size:12px" data-h="tdel" data-v="' + t.id + '">حذف</button></div></div>';
+    }).join('') || '<div class="card mu">کاری با این فیلتر نیست.</div>';
+    return f + cards;
+  }
+  function tasksReload() { cache.ts = 0; H.members = null; H.tasks = null; load(); }
+
+  /* ---------- پیشنهادها ---------- */
+  function transfersHtml() {
+    var l = H.transfers || [];
+    if (!l.length) return '<div class="card mu">پیشنهاد جدیدی در انتظار نیست.</div>';
+    return l.map(function (t) {
+      var it = t.item || {};
+      var line = t.kind === 'file'
+        ? '<b>فایل: ' + esc(it.area) + '</b> · ' + fa(it.size) + ' متر · ' + fa(it.price) + ' تومان<div class="mu">' + esc(FC[it.cat] || '') + ' · مالک: ' + esc(it.owner) + (it.phone ? ' · ' + esc(it.phone) : '') + '</div>'
+        : '<b>مشتری: ' + esc(it.name) + '</b><div class="mu">' + esc(FC[it.cat] || '') + (+it.bmax ? ' · تا ' + fa(it.bmax) + ' تومان' : '') + (it.area ? ' · ' + esc(it.area) : '') + (it.phone ? ' · ' + esc(it.phone) : '') + '</div>';
+      return '<div class="card"><div class="row"><div>' + line + '<div class="mu">پیشنهاد عضو: ' + esc(t.member) + ' · ' + dt(t.created, 1) + '</div></div></div><div style="display:flex;gap:6px;margin-top:8px"><button class="btn" style="padding:2px 10px;font-size:12px" data-h="tok" data-v="' + t.id + '">تأیید و افزودن به لیست اصلی</button><button class="btn g" style="padding:2px 10px;font-size:12px" data-h="tno" data-v="' + t.id + '">رد کن</button></div></div>';
+    }).join('');
+  }
+  function approve(id) {
+    var t = (H.transfers || []).find(function (x) { return x.id === id; });
+    if (!t) return;
+    rpc('admin_transfer_decide', { p_id: id, p_status: 'approved' }).then(function () {
+      var c = Object.assign({}, t.item || {});
+      ['code', 'st', 'proposed', 'id', 'off', 'ph'].forEach(function (k) { delete c[k]; });
+      c.note = (c.note ? c.note + '\n' : '') + 'ثبت‌شده توسط عضو ' + t.member;
+      c.cat = c.cat || 'A';
+      if (t.kind === 'file') { c.size = +c.size || 0; c.price = +c.price || 0; addF(c); }
+      else { c.budget = c.bmax ? 'تا ' + fa(c.bmax) + ' تومان' : ''; addM(c); }
+      cache.ts = 0; H.transfers = (H.transfers || []).filter(function (x) { return x.id !== id; }); cache.transfers = H.transfers;
+      render(); draw(); msg('به لیست اصلی اضافه شد.');
+    }).catch(fail);
+  }
+  function reject(id) {
+    rpc('admin_transfer_decide', { p_id: id, p_status: 'rejected' }).then(function () {
+      cache.ts = 0; H.transfers = (H.transfers || []).filter(function (x) { return x.id !== id; }); cache.transfers = H.transfers; draw();
+    }).catch(fail);
+  }
+
+  /* ---------- کلیک‌ها ---------- */
+  function onClick(e) {
+    var b = e.target.closest('[data-h]');
+    if (!b) return;
+    var a = b.dataset.h, v = b.dataset.v;
+    if (b.tagName === 'SELECT') return;
+    if (a === 'close') { var el = document.getElementById('hub'); if (el) el.remove(); render(); }
+    else if (a === 'tab') { H.tab = v; H.view = null; draw(); load(); }
+    else if (a === 'view') openView(v);
+    else if (a === 'back') { H.view = null; body(); }
+    else if (a === 'vtab') { H.vtab = v; body(); }
+    else if (a === 'assign') assignDialog(v);
+    else if (a === 'perms') permsDialog(v);
+    else if (a === 'toggle') toggle(v);
+    else if (a === 'tnote') {
+      var ta = document.getElementById('hn-' + v);
+      if (!ta || !ta.value.trim()) return;
+      rpc('admin_task_note', { p_id: v, p_body: ta.value.trim() }).then(tasksReload).catch(fail);
+    }
+    else if (a === 'tstatus') { var p = v.split('|'); rpc('admin_task_update', { p_id: p[0], p_status: p[1], p_title: null, p_desc: null, p_due: null }).then(tasksReload).catch(fail); }
+    else if (a === 'tdel') form('این کار حذف شود؟', [], function () { rpc('admin_task_delete', { p_id: v }).then(tasksReload).catch(fail); }, 'بله، حذف شود');
+    else if (a === 'tok') approve(v);
+    else if (a === 'tno') reject(v);
+  }
+  document.addEventListener('change', function (e) {
+    var t = e.target;
+    if (!t || !t.dataset || (t.dataset.h !== 'fm' && t.dataset.h !== 'fs')) return;
+    if (t.dataset.h === 'fm') H.fm = t.value; else H.fs = t.value;
+    H.tasks = null; load();
+  });
+
+  /* ---------- ورودی‌ها در برنامه ---------- */
+  var on = window.noteBlk;
+  window.noteBlk = function (k, code, note) {
+    var b = on(k, code, note);
+    if (!S.admin || (k !== 'f' && k !== 'm')) return b;
+    return b + '<div style="margin-top:8px"><button class="btn g" style="padding:2px 10px;font-size:12px" onclick="assignFrom(\'' + k + '\',\'' + code + '\')">ارجاع به مشاور</button></div>';
+  };
+  var os = window.setV;
+  window.setV = function () {
+    var h = os();
+    var mk = '<div class="card"><b>رمز مدیر</b>', i = h.indexOf(mk);
+    if (i < 0) return h;
+    var card = '<div class="card"><b>مرکز مدیریت اعضا و کارها</b><div class="note">آمار و دسترسی هر عضو، دیدن فایل‌ها و مشتری‌هایشان، ارجاع کار و تأیید پیشنهادها.</div><div style="margin-top:10px"><button class="btn" onclick="openHub(\'m\')">باز کردن</button></div></div>';
+    return h.slice(0, i) + card + h.slice(i);
+  };
+
+  /* ---------- داشبورد: کارهای عقب‌افتاده و پیشنهادها ---------- */
+  function refresh() {
+    if (Date.now() - cache.ts < 60000) return;
+    cache.ts = Date.now();
+    Promise.all([rpc('admin_tasks', { p_member: '', p_status: '' }), rpc('admin_transfers', { p_status: 'pending' })]).then(function (r) {
+      var a = Array.isArray(r[0]) ? r[0] : [], b = Array.isArray(r[1]) ? r[1] : [];
+      var sig = JSON.stringify([a.map(function (x) { return x.id + x.status + x.updated; }), b.map(function (x) { return x.id; })]);
+      if (sig !== cache.sig) { cache.tasks = a; cache.transfers = b; cache.sig = sig; if (S.tab === 'dash') render(); }
+    }).catch(function () {});
+  }
+  var od = window.dash;
+  window.dash = function () {
+    var h = od();
+    if (!S.admin) return h;
+    refresh();
+    var lt = cache.tasks.filter(late), tr = cache.transfers.length;
+    if (!lt.length && !tr) return h;
+    var card = '<div class="sec">مشاورها</div><div class="card warn">' +
+      lt.map(function (t) { return '<div class="mu" style="margin:4px 0">⏰ ' + esc(t.member) + ' · ' + esc(t.title) + ' · مهلت: ' + dt(t.due) + '</div>'; }).join('') +
+      (tr ? '<div class="mu" style="margin:4px 0">📥 ' + fa(tr) + ' پیشنهاد فایل یا مشتری در انتظار تأیید توست</div>' : '') +
+      '<div style="margin-top:8px"><button class="btn" onclick="openHub(\'' + (lt.length ? 't' : 'p') + '\')">باز کردن مرکز مدیریت</button></div></div>';
+    var mk2 = '<div class="sec">وضعیت دسته‌ها</div>', i = h.indexOf(mk2);
     return i < 0 ? h + card : h.slice(0, i) + card + h.slice(i);
   };
 })();
